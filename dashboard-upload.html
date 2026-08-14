@@ -1,0 +1,410 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>농업기자재 보조금 신청 심사 대시보드 (업로드형)</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.32.0/plotly.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+
+  <style>
+    :root{ --bg:#fff; --border:#e9e9e9; --text:#111; --muted:#555; --accent:#2d6cdf; }
+    body { font-family: sans-serif; margin: 16px; background: var(--bg); color: var(--text); }
+    h2 { margin: 8px 0 14px; }
+    .controls { margin-bottom: 14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .controls .group{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    label { font-size:13px; color:var(--muted); margin-right:6px; }
+    select, input, button { padding:8px; font-size:14px; }
+    button { background: var(--accent); color:#fff; border:0; border-radius:8px; cursor:pointer; }
+    button:active{ transform: translateY(1px); }
+
+    .row { display:flex; gap:16px; flex-wrap:wrap; }
+    .card { border:1px solid var(--border); border-radius:10px; padding:12px 14px; min-width: 170px; }
+    .card span { font-size:13px; color:var(--muted); }
+    .card b { display:block; font-size:18px; margin-top:6px; }
+
+    .chart { width:100%; height:420px; }
+    .chart.small { height:320px; }
+
+    .section-title { margin: 18px 0 10px; }
+    .grid-2 > .chart { flex: 1 1 520px; }
+    .grid-2 { display:flex; gap:16px; flex-wrap:wrap; }
+    .grid-2 .chart.small { height:320px; }
+    .note { font-size:12px; color:var(--muted); margin-top:6px; }
+    .kpi-wrap { gap:16px; }
+  </style>
+</head>
+
+<body>
+  <h2>농업기자재 보조금 신청 심사 대시보드</h2>
+
+  <div class="controls">
+    <input id="csvFile" type="file" accept=".csv"/>
+
+    <div class="group">
+      <div>
+        <label>심사결과</label>
+        <select id="filterResult">
+          <option value="ALL">전체</option>
+          <option value="적격">적격</option>
+          <option value="반려">반려</option>
+        </select>
+      </div>
+
+      <div>
+        <label>읍면</label>
+        <select id="filterTown"><option value="ALL">전체</option></select>
+      </div>
+
+      <div>
+        <label>주작목</label>
+        <select id="filterCrop"><option value="ALL">전체</option></select>
+      </div>
+
+      <div>
+        <label>소관부서</label>
+        <select id="filterDept"><option value="ALL">전체</option></select>
+      </div>
+
+      <button id="applyBtn" type="button">적용</button>
+    </div>
+  </div>
+
+  <div class="row kpi-wrap">
+    <div class="card"><span>총 건수</span><b id="kpiCount">-</b></div>
+    <div class="card"><span>적격률</span><b id="kpiAccRate">-</b></div>
+    <div class="card"><span>보조금액 합계</span><b id="kpiSumSub">-</b></div>
+    <div class="card"><span>경작면적 합계(ha)</span><b id="kpiSumArea">-</b></div>
+    <div class="card"><span>증빙완비율</span><b id="kpiProofRate">-</b></div>
+    <div class="card"><span>중복(3년내) 비율</span><b id="kpiDupRate">-</b></div>
+  </div>
+
+  <div class="section-title"><b>분포/Top</b></div>
+
+  <div class="grid-2">
+    <div id="pieResult" class="chart small"></div>
+    <div id="barRejectReason" class="chart small"></div>
+  </div>
+
+  <div class="section-title"><b>지역/주작목/부서</b></div>
+
+  <div class="grid-2">
+    <div id="barTownSub" class="chart"></div>
+    <div id="barDeptAccRate" class="chart"></div>
+  </div>
+
+  <div class="grid-2">
+    <div id="barCropSub" class="chart"></div>
+    <div id="barProofFlags" class="chart"></div>
+  </div>
+
+  <div class="section-title"><b>관계</b></div>
+  <div id="scatterAreaSub" class="chart"></div>
+
+  <div class="note">
+    CSV에 컬럼명이 아래와 같이 존재해야 합니다: 신청번호, 읍면, 주작목, 경작면적_ha, 총사업비_원, 보조율_pct, 보조금액_원, 경영체등록, 3년내중복, 증빙완비, 심사결과, 반려사유, 소관부서.
+  </div>
+
+<script>
+  let DATA = [];
+
+  function toNum(v){
+    if (v === '' || v == null) return null;
+    const s = String(v).replace(/,/g,'').trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isNaN(n) ? null : n;
+  }
+
+  function toBoolY(v){
+    return String(v ?? '').trim() === 'Y';
+  }
+
+  function formatKRW(n){
+    if (n == null || Number.isNaN(n)) return '-';
+    return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",") + " 원";
+  }
+
+  function sum(arr){
+    return arr.reduce((a,b)=>a+(Number(b)||0),0);
+  }
+
+  function uniqueVals(rows, field){
+    const s = new Set(rows.map(r => (r[field] ?? '').toString().trim()).filter(v=>v));
+    return [...s].sort((a,b)=>a.localeCompare(b,'ko'));
+  }
+
+  function topNFromReason(rows, n=10){
+    const m = new Map();
+    for (const r of rows){
+      const reason = (r['반려사유'] || '').trim();
+      if (!reason) continue;
+      m.set(reason, (m.get(reason)||0) + 1);
+    }
+    return [...m.entries()].sort((a,b)=>b[1]-a[1]).slice(0,n);
+  }
+
+  function applyAndRender(){
+    if (!DATA.length) return;
+
+    const result = document.getElementById('filterResult').value;
+    const town = document.getElementById('filterTown').value;
+    const crop = document.getElementById('filterCrop').value;
+    const dept = document.getElementById('filterDept').value;
+
+    const filtered = DATA.filter(r=>{
+      const okResult = (result==='ALL') || (r['심사결과']===result);
+      const okTown = (town==='ALL') || ((r['읍면']||'')===town);
+      const okCrop = (crop==='ALL') || ((r['주작목']||'')===crop);
+      const okDept = (dept==='ALL') || ((r['소관부서']||'')===dept);
+      return okResult && okTown && okCrop && okDept;
+    });
+
+    const total = filtered.length;
+    const acc = filtered.filter(r=>r['심사결과']==='적격').length;
+    const proofY = filtered.filter(r=>r['증빙완비']===true).length;
+    const dupY = filtered.filter(r=>r['3년내중복']===true).length;
+
+    const sumSub = sum(filtered.map(r=>r['보조금액_원']));
+    const sumArea = sum(filtered.map(r=>r['경작면적_ha']));
+
+    document.getElementById('kpiCount').textContent = total.toLocaleString('ko-KR');
+    document.getElementById('kpiAccRate').textContent = total ? ((acc/total)*100).toFixed(1)+'%' : '-';
+    document.getElementById('kpiSumSub').textContent = formatKRW(sumSub);
+    document.getElementById('kpiSumArea').textContent = total ? sumArea.toFixed(2) : '-';
+    document.getElementById('kpiProofRate').textContent = total ? ((proofY/total)*100).toFixed(1)+'%' : '-';
+    document.getElementById('kpiDupRate').textContent = total ? ((dupY/total)*100).toFixed(1)+'%' : '-';
+
+    // 1) 심사결과 파이
+    Plotly.newPlot('pieResult', [{
+      type:'pie',
+      labels:['적격','반려'],
+      values:[acc, total-acc],
+      textinfo:'label+percent'
+    }], {margin:{l:20,r:20,t:20,b:20}, height:320, showlegend:false});
+
+    // 2) 반려사유 Top
+    const topReasons = topNFromReason(filtered, 10);
+    Plotly.newPlot('barRejectReason', [{
+      type:'bar', orientation:'h',
+      y: topReasons.map(x=>x[0]),
+      x: topReasons.map(x=>x[1]),
+      marker:{color:'#d64550'}
+    }], {
+      margin:{l:160,r:20,t:20,b:40},
+      height:320
+    });
+
+    // 3) 읍면별 보조금액 Top
+    const townGroups = new Map();
+    for (const r of filtered){
+      const k = (r['읍면']||'').trim();
+      if (!k) continue;
+      townGroups.set(k, (townGroups.get(k)||0) + (Number(r['보조금액_원'])||0));
+    }
+    const townArr = [...townGroups.entries()].sort((a,b)=>b[1]-a[1]).slice(0, 15);
+    Plotly.newPlot('barTownSub', [{
+      type:'bar',
+      x: townArr.map(x=>x[0]),
+      y: townArr.map(x=>x[1]),
+      marker:{color:'#4e79a7'}
+    }], {
+      margin:{l:50,r:20,t:20,b:120},
+      xaxis:{tickangle:-45},
+      height:420
+    });
+
+    // 4) 부서별 적격률
+    const deptGroups = new Map();
+    for (const r of filtered){
+      const k = (r['소관부서']||'').trim();
+      if (!k) continue;
+      if (!deptGroups.has(k)) deptGroups.set(k, {total:0, acc:0});
+      const obj = deptGroups.get(k);
+      obj.total += 1;
+      if (r['심사결과']==='적격') obj.acc += 1;
+    }
+    const deptArr = [...deptGroups.entries()]
+      .map(([k,v])=>({k, rate: v.total ? (v.acc/v.total)*100 : 0, total:v.total}))
+      .sort((a,b)=>b.rate-a.rate)
+      .slice(0, 12);
+
+    Plotly.newPlot('barDeptAccRate', [{
+      type:'bar',
+      x: deptArr.map(x=>x.k),
+      y: deptArr.map(x=>x.rate),
+      marker:{color:'#2d6cdf'},
+      text: deptArr.map(x=>`${x.rate.toFixed(1)}% (${x.total}건)`),
+      textposition:'auto'
+    }], {
+      margin:{l:60,r:20,t:20,b:120},
+      xaxis:{tickangle:-35},
+      yaxis:{title:'적격률(%)'},
+      height:420
+    });
+
+    // 5) 주작목별 보조금액 Top
+    const cropGroups = new Map();
+    for (const r of filtered){
+      const k = (r['주작목']||'').trim();
+      if (!k) continue;
+      cropGroups.set(k, (cropGroups.get(k)||0) + (Number(r['보조금액_원'])||0));
+    }
+    const cropArr = [...cropGroups.entries()].sort((a,b)=>b[1]-a[1]).slice(0, 15);
+
+    Plotly.newPlot('barCropSub', [{
+      type:'bar',
+      x: cropArr.map(x=>x[0]),
+      y: cropArr.map(x=>x[1]),
+      marker:{color:'#59a14f'}
+    }], {
+      margin:{l:50,r:20,t:20,b:120},
+      xaxis:{tickangle:-45},
+      height:420
+    });
+
+    // 6) 플래그 요약(증빙완비/경영체등록/중복)
+    const flagStats = {
+      증빙완비: {Y:0, N:0},
+      경영체등록: {Y:0, N:0},
+      '3년내중복': {Y:0, N:0}
+    };
+    for (const r of filtered){
+      flagStats['증빙완비'][r['증빙완비']===true ? 'Y' : 'N'] += 1;
+      flagStats['경영체등록'][r['경영체등록']===true ? 'Y' : 'N'] += 1;
+      flagStats['3년내중복'][r['3년내중복']===true ? 'Y' : 'N'] += 1;
+    }
+    Plotly.newPlot('barProofFlags', [{
+      type:'bar',
+      name:'Y',
+      x:['증빙완비','경영체등록','3년내중복'],
+      y:[flagStats['증빙완비'].Y, flagStats['경영체등록'].Y, flagStats['3년내중복'].Y],
+      marker:{color:'#2ecc71'}
+    },{
+      type:'bar',
+      name:'N',
+      x:['증빙완비','경영체등록','3년내중복'],
+      y:[flagStats['증빙완비'].N, flagStats['경영체등록'].N, flagStats['3년내중복'].N],
+      marker:{color:'#f1c40f'}
+    }], {
+      barmode:'group',
+      margin:{l:60,r:20,t:20,b:60},
+      height:420,
+      yaxis:{title:'건수'}
+    });
+
+    // 7) 산점도(면적 vs 보조금액, 색=심사결과)
+    const accPts = filtered.filter(r=>r['심사결과']==='적격');
+    const rejPts = filtered.filter(r=>r['심사결과']==='반려');
+
+    function pts(rows){
+      return {
+        x: rows.map(r=>Number(r['경작면적_ha'])||null),
+        y: rows.map(r=>Number(r['보조금액_원'])||null),
+        size: rows.map(r=>Number(r['총사업비_원'])||0),
+        text: rows.map(r=> `${r['신청번호'] || ''}`)
+      };
+    }
+    const A = pts(accPts);
+    const B = pts(rejPts);
+
+    Plotly.newPlot('scatterAreaSub', [
+      {
+        type:'scatter', mode:'markers', name:'적격',
+        x:A.x, y:A.y,
+        marker:{
+          size: A.size.map(s=>Math.max(8, Math.min(28, s/800000))),
+          opacity:0.75, color:'#4e79a7'
+        },
+        text:A.text,
+        hovertemplate:'%{text}<br>면적=%{x}<br>보조금=%{y}<extra></extra>'
+      },
+      {
+        type:'scatter', mode:'markers', name:'반려',
+        x:B.x, y:B.y,
+        marker:{
+          size: B.size.map(s=>Math.max(8, Math.min(28, s/800000))),
+          opacity:0.75, color:'#d64550'
+        },
+        text:B.text,
+        hovertemplate:'%{text}<br>면적=%{x}<br>보조금=%{y}<extra></extra>'
+      }
+    ], {
+      margin:{l:60,r:20,t:20,b:50},
+      height:460,
+      xaxis:{title:'경작면적(ha)'},
+      yaxis:{title:'보조금액(원)'}
+    });
+  }
+
+  document.getElementById('applyBtn').addEventListener('click', applyAndRender);
+
+  document.getElementById('csvFile').addEventListener('change', (e)=>{
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    Papa.parse(file, {
+      header:true,
+      skipEmptyLines:true,
+      complete:(results)=>{
+        const rows = (results.data || []).map(r=>{
+          const out = {...r};
+
+          // 숫자 변환
+          out['경작면적_ha'] = toNum(out['경작면적_ha']);
+          out['총사업비_원'] = toNum(out['총사업비_원']);
+          out['보조율_pct'] = toNum(out['보조율_pct']);
+          out['보조금액_원'] = toNum(out['보조금액_원']);
+
+          // Y/N 변환
+          out['경영체등록'] = toBoolY(out['경영체등록']);
+          out['3년내중복'] = toBoolY(out['3년내중복']);
+          out['증빙완비'] = toBoolY(out['증빙완비']);
+
+          // 문자열 정리
+          out['접수일자'] = (out['접수일자'] ?? '').toString().trim() || null;
+          out['심사결과'] = (out['심사결과'] ?? '').toString().trim();
+          out['반려사유'] = (out['반려사유'] ?? '').toString().trim();
+          out['읍면'] = (out['읍면'] ?? '').toString().trim();
+          out['주작목'] = (out['주작목'] ?? '').toString().trim();
+          out['소관부서'] = (out['소관부서'] ?? '').toString().trim();
+
+          return out;
+        });
+
+        DATA = rows;
+
+        // 필터 옵션 채우기
+        const townSel = document.getElementById('filterTown');
+        const cropSel = document.getElementById('filterCrop');
+        const deptSel = document.getElementById('filterDept');
+
+        townSel.innerHTML = '<option value="ALL">전체</option>';
+        cropSel.innerHTML = '<option value="ALL">전체</option>';
+        deptSel.innerHTML = '<option value="ALL">전체</option>';
+
+        uniqueVals(DATA,'읍면').forEach(t=>{
+          const opt=document.createElement('option');
+          opt.value=t; opt.textContent=t;
+          townSel.appendChild(opt);
+        });
+        uniqueVals(DATA,'주작목').forEach(c=>{
+          const opt=document.createElement('option');
+          opt.value=c; opt.textContent=c;
+          cropSel.appendChild(opt);
+        });
+        uniqueVals(DATA,'소관부서').forEach(d=>{
+          const opt=document.createElement('option');
+          opt.value=d; opt.textContent=d;
+          deptSel.appendChild(opt);
+        });
+
+        applyAndRender();
+      },
+      error:(err)=>alert('CSV 파싱 실패: ' + err.message)
+    });
+  });
+</script>
+</body>
+</html>
